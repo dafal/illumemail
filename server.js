@@ -92,6 +92,54 @@ const MAX_SCREENSHOT_HEIGHT = parseInt(process.env.MAX_SCREENSHOT_HEIGHT || '150
 // Offline mode: when enabled, block all outgoing network requests (remote images, fonts, etc.)
 const OFFLINE_MODE = process.env.OFFLINE_MODE === '1';
 
+// Parses an integer setting from the environment. Anything that isn't a plain
+// whole number falls back to the default; valid numbers are clamped to
+// [min, max] so a typo can't make a render wait forever or not at all.
+function parseIntSetting(name, fallback, min, max) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const text = String(raw).trim();
+    if (!/^\d+$/.test(text)) {
+        logger.warn('Ignoring invalid integer setting, using default', { name, value: raw, default: fallback });
+        return fallback;
+    }
+    return Math.min(max, Math.max(min, parseInt(text, 10)));
+}
+
+// Hard ceiling for one whole render (page load, network wait, screenshots).
+// Kept safely under 60 s so a caller with a 60 s timeout always gets an answer.
+const RENDER_TOTAL_TIMEOUT_MS = 50000;
+
+// How long to wait for the page's remote resources (images, fonts, tracking
+// pixels) to finish loading before taking the screenshot anyway. A resource
+// that never answers no longer fails the render: we stop waiting, stop the
+// outstanding loads and capture what has arrived. Clamped to leave room for
+// the screenshots inside RENDER_TOTAL_TIMEOUT_MS.
+// (Minimum 1000: Puppeteer treats a timeout of 0 as "wait forever".)
+const RENDER_NETWORK_WAIT_MS = parseIntSetting('RENDER_NETWORK_WAIT_MS', 20000, 1000, 35000);
+
+// Idle window that counts as "network idle" (same as Puppeteer's networkidle0).
+const NETWORK_IDLE_TIME_MS = 500;
+
+// How long page.close() may take before we give up on it and move on.
+const PAGE_CLOSE_TIMEOUT_MS = 5000;
+
+class RenderTimeoutError extends Error {
+    constructor(ms) {
+        super(`Rendering did not finish within ${ms} ms`);
+        this.name = 'RenderTimeoutError';
+    }
+}
+
+// Rejects with `makeError()` if `promise` hasn't settled within `ms`.
+function withTimeout(promise, ms, makeError) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(makeError()), ms);
+    });
+    return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 // Accepts the usual truthy/falsy spellings so the flag behaves the same whether
 // it arrives from the environment or a query string. Anything unrecognised
 // (including undefined) falls back to the caller's default.
@@ -601,6 +649,128 @@ async function captureScreenshot(page, dimensions, messageId) {
     return { buffer, heightTruncated: false };
 }
 
+// Closes a page, never throwing and never waiting longer than
+// PAGE_CLOSE_TIMEOUT_MS. A page left open leaks a Chrome tab with its hung
+// requests, so this runs on every path, success or failure.
+async function closePage(page) {
+    try {
+        await withTimeout(page.close(), PAGE_CLOSE_TIMEOUT_MS,
+            () => new Error(`page.close() did not finish within ${PAGE_CLOSE_TIMEOUT_MS} ms`));
+        logger.debug('Puppeteer page closed');
+    } catch (err) {
+        logger.warn('Failed to close Puppeteer page', { error: err.message });
+    }
+}
+
+// Loads the email HTML into `page` and screenshots it. Remote resources get
+// at most RENDER_NETWORK_WAIT_MS to finish; when that runs out the outstanding
+// loads are stopped and the screenshot shows what has arrived, flagged by
+// `networkIncomplete`.
+async function renderInPage(page, emailHtml, { theme, messageId, deadlineAt, stageTimings }) {
+    const remainingMs = () => Math.max(1000, deadlineAt - Date.now());
+
+    logger.debug('Setting viewport', { width: 1024, height: 0 });
+    await page.setViewport({ width: 1024, height: 0 });
+
+    // Requests still in flight, so a capped render can say how many it left
+    // behind. Only a count reaches the info log; URLs go to debug.
+    const pendingRequests = new Set();
+    page.on('request', (request) => pendingRequests.add(request));
+    page.on('requestfinished', (request) => pendingRequests.delete(request));
+    page.on('requestfailed', (request) => pendingRequests.delete(request));
+
+    // In offline mode, block all outgoing network requests
+    if (OFFLINE_MODE) {
+        await page.setRequestInterception(true);
+        page.on('request', (request) => {
+            const url = request.url();
+            // Allow data URIs and inline content, block everything else
+            if (url.startsWith('data:')) {
+                request.continue();
+            } else {
+                logger.debug('Blocked outgoing request (offline mode)', { url });
+                request.abort('blockedbyclient');
+            }
+        });
+    }
+
+    // 'domcontentloaded' only needs the HTML itself, so setContent returns even
+    // when a subresource never answers. The subresources get their own,
+    // bounded wait below.
+    logger.debug('Loading HTML content into page');
+    await page.setContent(emailHtml, { waitUntil: 'domcontentloaded', timeout: remainingMs() });
+
+    // Wait for the network to go idle (networkidle0) and the load event, as
+    // before, but only up to the cap. Offline mode blocks every non-data:
+    // request, so this normally returns at once there; it is bounded anyway.
+    const networkTimer = createTimer();
+    const networkWaitMs = Math.min(RENDER_NETWORK_WAIT_MS, remainingMs());
+    let networkIncomplete = false;
+    let pendingRequestCount = 0;
+    try {
+        await Promise.all([
+            page.waitForNetworkIdle({ idleTime: NETWORK_IDLE_TIME_MS, timeout: networkWaitMs }),
+            page.waitForFunction(() => document.readyState === 'complete', { timeout: networkWaitMs, polling: 100 })
+        ]);
+    } catch (err) {
+        if (!(err instanceof puppeteer.TimeoutError)) throw err;
+        networkIncomplete = true;
+        pendingRequestCount = pendingRequests.size;
+        logger.debug('Network wait cap reached, capturing what has loaded', {
+            networkWaitMs,
+            pendingRequestCount,
+            pendingUrls: [...pendingRequests].map((request) => request.url())
+        });
+        // Stop the outstanding loads so they don't keep running (or change the
+        // layout) while we take the screenshot.
+        try {
+            await page.evaluate(() => window.stop());
+        } catch (stopErr) {
+            logger.debug('window.stop() failed', { error: stopErr.message });
+        }
+    }
+    stageTimings.networkWait = networkTimer.elapsed();
+
+    // Get actual page dimensions, capping width to viewport
+    const dimensions = await page.evaluate(() => {
+        return {
+            width: Math.min(document.documentElement.scrollWidth, 1024),
+            height: document.documentElement.scrollHeight
+        };
+    });
+
+    logger.debug('Page dimensions detected', {
+        width: dimensions.width,
+        height: dimensions.height,
+        maxHeight: MAX_SCREENSHOT_HEIGHT
+    });
+
+    // Capture the requested theme(s). Both come from this one page load:
+    // the dark rendition only recolours the DOM, it never reloads.
+    const screenshots = {};
+    let heightTruncated = false;
+
+    if (theme === 'light' || theme === 'both') {
+        const captureTimer = createTimer();
+        const capture = await captureScreenshot(page, dimensions, messageId);
+        screenshots.light = capture.buffer;
+        heightTruncated = capture.heightTruncated;
+        stageTimings.screenshotLight = captureTimer.elapsed();
+    }
+
+    if (theme === 'dark' || theme === 'both') {
+        const captureTimer = createTimer();
+        const adjustedElements = await page.evaluate(applyDarkModeInPage);
+        logger.debug('Applied dark mode to page', { adjustedElements });
+        const capture = await captureScreenshot(page, dimensions, messageId);
+        screenshots.dark = capture.buffer;
+        heightTruncated = capture.heightTruncated;
+        stageTimings.screenshotDark = captureTimer.elapsed();
+    }
+
+    return { dimensions, screenshots, heightTruncated, networkIncomplete, pendingRequestCount };
+}
+
 // Helper function to process email content
 async function processEmailContent(emailContent, res, requestMetadata = {}, options = {}) {
     const showAttachmentBanner = options.showAttachmentBanner ?? ATTACHMENT_BANNER;
@@ -653,69 +823,45 @@ async function processEmailContent(emailContent, res, requestMetadata = {}, opti
             duration_ms: stageTimings.htmlGeneration
         });
 
-        // Render HTML and take a screenshot
+        // Render HTML and take a screenshot. The whole render (page creation,
+        // load, network wait, screenshots) is bounded by RENDER_TOTAL_TIMEOUT_MS
+        // measured from the start of this request, and the page is always
+        // closed afterwards, whatever happened.
         const renderTimer = createTimer();
-        logger.debug('Creating Puppeteer page');
-        const browserInstance = await getBrowser();
-        const page = await browserInstance.newPage();
+        const deadlineAt = Date.now() + Math.max(1000, RENDER_TOTAL_TIMEOUT_MS - overallTimer.elapsed());
+        let page = null;
+        let abandoned = false;
+        let closing = null;
+        const closeOnce = () => {
+            if (page && !closing) closing = closePage(page);
+            return closing;
+        };
 
-        logger.debug('Setting viewport', { width: 1024, height: 0 });
-        await page.setViewport({ width: 1024, height: 0 });
+        const work = (async () => {
+            logger.debug('Creating Puppeteer page');
+            const browserInstance = await getBrowser();
+            page = await browserInstance.newPage();
+            if (abandoned) {
+                // The deadline passed while the page was being created.
+                await closeOnce();
+                throw new RenderTimeoutError(RENDER_TOTAL_TIMEOUT_MS);
+            }
+            return renderInPage(page, emailHtml, { theme, messageId, deadlineAt, stageTimings });
+        })();
+        // If the deadline wins the race below, `work` rejects later (its page is
+        // closed under it); that rejection is expected and must not go unhandled.
+        work.catch(() => {});
 
-        // In offline mode, block all outgoing network requests
-        if (OFFLINE_MODE) {
-            await page.setRequestInterception(true);
-            page.on('request', (request) => {
-                const url = request.url();
-                // Allow data URIs and inline content, block everything else
-                if (url.startsWith('data:')) {
-                    request.continue();
-                } else {
-                    logger.debug('Blocked outgoing request (offline mode)', { url });
-                    request.abort('blockedbyclient');
-                }
+        let render;
+        try {
+            render = await withTimeout(work, deadlineAt - Date.now(), () => {
+                abandoned = true;
+                return new RenderTimeoutError(RENDER_TOTAL_TIMEOUT_MS);
             });
+        } finally {
+            await closeOnce();
         }
-
-        logger.debug('Loading HTML content into page');
-        await page.setContent(emailHtml, { waitUntil: OFFLINE_MODE ? 'load' : 'networkidle0', timeout: 60000 });
-
-        // Get actual page dimensions, capping width to viewport
-        const dimensions = await page.evaluate(() => {
-            return {
-                width: Math.min(document.documentElement.scrollWidth, 1024),
-                height: document.documentElement.scrollHeight
-            };
-        });
-
-        logger.debug('Page dimensions detected', {
-            width: dimensions.width,
-            height: dimensions.height,
-            maxHeight: MAX_SCREENSHOT_HEIGHT
-        });
-
-        // Capture the requested theme(s). Both come from this one page load:
-        // the dark rendition only recolours the DOM, it never reloads.
-        const screenshots = {};
-        let heightTruncated = false;
-
-        if (theme === 'light' || theme === 'both') {
-            const captureTimer = createTimer();
-            const capture = await captureScreenshot(page, dimensions, messageId);
-            screenshots.light = capture.buffer;
-            heightTruncated = capture.heightTruncated;
-            stageTimings.screenshotLight = captureTimer.elapsed();
-        }
-
-        if (theme === 'dark' || theme === 'both') {
-            const captureTimer = createTimer();
-            const adjustedElements = await page.evaluate(applyDarkModeInPage);
-            logger.debug('Applied dark mode to page', { adjustedElements });
-            const capture = await captureScreenshot(page, dimensions, messageId);
-            screenshots.dark = capture.buffer;
-            heightTruncated = capture.heightTruncated;
-            stageTimings.screenshotDark = captureTimer.elapsed();
-        }
+        const { dimensions, screenshots, heightTruncated, networkIncomplete, pendingRequestCount } = render;
 
         stageTimings.rendering = renderTimer.elapsed();
 
@@ -729,9 +875,6 @@ async function processEmailContent(emailContent, res, requestMetadata = {}, opti
             heightTruncated,
             capturedHeight: heightTruncated ? MAX_SCREENSHOT_HEIGHT : dimensions.height
         });
-
-        await page.close();
-        logger.debug('Puppeteer page closed');
 
         // Calculate total time
         stageTimings.total = overallTimer.elapsed();
@@ -749,6 +892,8 @@ async function processEmailContent(emailContent, res, requestMetadata = {}, opti
             screenshotSizes,
             heightTruncated,
             pageHeight: dimensions.height,
+            networkIncomplete,
+            pendingRequestCount,
             ...requestMetadata
         });
 
@@ -763,6 +908,7 @@ async function processEmailContent(emailContent, res, requestMetadata = {}, opti
         }
 
         res.setHeader('X-Email-Theme', theme);
+        res.setHeader('X-Render-Network-Incomplete', networkIncomplete ? 'true' : 'false');
 
         if (theme === 'both') {
             // Two images can't share one image/jpeg body, so return them
@@ -784,6 +930,11 @@ async function processEmailContent(emailContent, res, requestMetadata = {}, opti
             timings: stageTimings,
             ...requestMetadata
         });
+        if (err instanceof RenderTimeoutError) {
+            // The render itself ran out of time (not the email's fault):
+            // answer before the caller's own timeout instead of hanging.
+            return res.status(504).send({ error: err.message });
+        }
         res.status(400).send({ error: err.message });
     }
 }
@@ -911,6 +1062,8 @@ app.listen(PORT, () => {
         maxFileSizeMB: MAX_FILE_SIZE_MB,
         maxScreenshotHeight: MAX_SCREENSHOT_HEIGHT,
         offlineMode: OFFLINE_MODE,
+        renderNetworkWaitMs: RENDER_NETWORK_WAIT_MS,
+        renderTotalTimeoutMs: RENDER_TOTAL_TIMEOUT_MS,
         attachmentBanner: ATTACHMENT_BANNER,
         attachmentBannerInline: ATTACHMENT_BANNER_INLINE,
         theme: THEME,

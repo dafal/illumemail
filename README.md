@@ -90,6 +90,7 @@ The dark render is produced from the same loaded page as the light one: after th
 | LOG_LEVEL | info | Logging verbosity level: `error`, `warn`, `info`, `debug`. |
 | LOG_FORMAT | json | Log output format: `json` (structured), `pretty` (colorized with metadata), `simple` (minimal). |
 | OFFLINE_MODE | 0 | When set to `1`, blocks all outgoing network requests during rendering (remote images, fonts, tracking pixels, etc. will not be loaded). |
+| RENDER_NETWORK_WAIT_MS | 20000 | How long (in ms) to wait for remote resources (images, fonts, tracking pixels) to finish loading before taking the screenshot anyway. When the wait runs out the render does not fail: the outstanding loads are stopped, the screenshot shows what has loaded, and the response carries `X-Render-Network-Incomplete: true`. Must be a whole number; clamped to 1000–35000, anything else falls back to the default. |
 | ATTACHMENT_BANNER | 0 | When set to `1`, renders the attachment strip above the message body. Off by default; can be overridden per request (see below). |
 | ATTACHMENT_BANNER_INLINE | 0 | When set to `1`, the banner also lists parts embedded in the HTML body (`cid:` images such as logos and signature graphics), tagged `inline`. By default only genuinely attached files are listed. |
 | THEME | light | Default rendering theme: `light`, `dark`, or `both` (JSON response with both renders). Can be overridden per request (see below). |
@@ -189,6 +190,14 @@ When a screenshot is truncated due to height limit, the following headers are in
 - `X-Screenshot-Height-Truncated: true`
 - `X-Actual-Page-Height: [pixels]` - The actual email height
 - `X-Captured-Height: [pixels]` - The maximum captured height
+
+Every successful response also carries:
+- `X-Render-Network-Incomplete: true|false` - `true` when some remote resources (for example a tracking pixel on a host that never answers) were still loading after `RENDER_NETWORK_WAIT_MS`; the screenshot then shows the email without them. The success log line records the same flag as `networkIncomplete`, with `pendingRequestCount` (the URLs are logged at `debug` level only).
+
+**Render time limit:**
+A whole render (page load, network wait and screenshots) is limited to 50 seconds, so a caller with a 60-second timeout always gets an answer. If that limit is reached the request fails with HTTP 504. The browser tab used for a render is always closed afterwards, on success and on failure alike.
+
+To check the network-wait cap locally, run `node scripts/verify-render-wait-cap.js`: it serves an email whose image points at a server that never answers and checks that a screenshot still comes back within the cap.
 
 ## Docker Compose
 A `docker-compose.yml` is included. Start the application with:
